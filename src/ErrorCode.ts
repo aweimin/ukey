@@ -87,25 +87,30 @@ export const ERROR_CODE_LIST: ErrorCodeEntry[] = Object.entries(ERROR_CODES).map
 	messageId: key.toLowerCase(), // messageId变为小写
 }));
 
+// 预建索引，避免每次查找都线性扫描错误码表
+const ERROR_CODE_BY_CODE = new Map<number, ErrorCodeEntry>(ERROR_CODE_LIST.map((item) => [item.code, item]));
+const ERROR_CODE_BY_VALUE = new Map<string, ErrorCodeEntry>(
+	ERROR_CODE_LIST.map((item) => [item.value.toLowerCase(), item])
+);
+
 // 通过值查找错误码
 export const getErrorCodeByValue = (value: string): ErrorCodeEntry | undefined => {
 	// 将输入值转换为小写进行匹配
-	const normalizedValue = value.toLowerCase();
-	return ERROR_CODE_LIST.find((item) => item.value === normalizedValue);
+	return ERROR_CODE_BY_VALUE.get(value.toLowerCase());
 };
 
 // 通过code查找错误码
 export const getErrorCodeByCode = (code: number): ErrorCodeEntry | undefined => {
-	return ERROR_CODE_LIST.find((item) => item.code === code);
-};
-
-// 通过key查找错误码
-export const getErrorCodeByKey = (key: ErrorCodeKey): ErrorCodeEntry | undefined => {
-	return ERROR_CODE_LIST.find((item) => item.key === key);
+	return ERROR_CODE_BY_CODE.get(code);
 };
 
 // 获取所有错误码的Map，方便快速查找
 export const ERROR_CODE_MAP = new Map<string, ErrorCodeEntry>(ERROR_CODE_LIST.map((item) => [item.key, item]));
+
+// 通过key查找错误码
+export const getErrorCodeByKey = (key: ErrorCodeKey): ErrorCodeEntry | undefined => {
+	return ERROR_CODE_MAP.get(key);
+};
 
 // 通过十六进制字符串转换为错误码
 export const getErrorCodeByHexString = (hexStr: string): ErrorCodeEntry | undefined => {
@@ -127,7 +132,7 @@ export const ERROR_CODE_LIST_SORTED: ErrorCodeEntry[] = [...ERROR_CODE_LIST].sor
 
 // 检查错误码是否存在（通过code）
 export const hasErrorCode = (code: number): boolean => {
-	return ERROR_CODE_LIST.some((item) => item.code === code);
+	return ERROR_CODE_BY_CODE.has(code);
 };
 
 // 获取所有错误码的code列表

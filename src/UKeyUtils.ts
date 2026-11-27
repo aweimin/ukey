@@ -67,8 +67,7 @@ class UKeyUtils {
 	 */
 	static reverseStrByHex(str: string): string {
 		if (str.length !== 8) {
-			console.log('int值应为8位16进制字符长度，请仔细检查一下: ' + str);
-			// 返回空串，调用方 parseInt 后得到 NaN，便于用 Number.isNaN 识别异常
+			// 返回空串，调用方 parseInt 后得到 NaN，便于用 Number.isNaN 识别异常；库本身不输出控制台日志
 			return '';
 		}
 		let result = '';
@@ -145,14 +144,9 @@ class UKeyUtils {
 	 */
 	static getResponseCode(response: string, index: number = 0): string {
 		if (!response || response.length < 8) {
-			console.log('response is invalid: ' + response);
 			return '0a000001'; // 返回一个失败的错误码
 		}
-		const responseCode = this.reverseStrByHex(response.substring(index, index + 8));
-		if (!responseCode || responseCode !== '00000000') {
-			console.log('bad responseCode: ' + responseCode + ', response: ' + response);
-		}
-		return responseCode;
+		return this.reverseStrByHex(response.substring(index, index + 8));
 	}
 
 	/**

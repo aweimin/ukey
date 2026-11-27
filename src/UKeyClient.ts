@@ -101,6 +101,97 @@ class UKeyClient {
 		}
 	}
 
+	/** 构造失败响应 */
+	private createFaultResponse(
+		ukeyResponse: UKeyWebSocketResponse,
+		error: UKeyError = getDefaultErrorCode()
+	): UKeyErrorResponse {
+		return { ...ukeyResponse, success: false, error };
+	}
+
+	/** 构造成功响应 */
+	private createSuccessResponse<T>(ukeyResponse: UKeyWebSocketResponse, data: T): UKeySuccessResponse<T> {
+		return { ...ukeyResponse, success: true, data };
+	}
+
+	/**
+	 * 统一处理返回十进制响应码的 void 类方法
+	 */
+	private handleVoidResponse(ukeyResponse: UKeyWebSocketResponse, operation: string): UKeyResponse<boolean> {
+		const { result, response } = ukeyResponse;
+		const error = getDefaultErrorCode();
+		if (!result) {
+			error.message = `${operation} error. `;
+			return this.createFaultResponse(ukeyResponse, error);
+		}
+		if (UKeyUtils.checkCode(response)) {
+			return this.createSuccessResponse(ukeyResponse, true);
+		}
+		// response 是一个10进制数，例如 167772165 -> 0x0a000005
+		this.fillErrorByCode(Number.parseInt(response), error);
+		return this.createFaultResponse(ukeyResponse, error);
+	}
+
+	/**
+	 * 统一处理十六进制报文：校验传输结果和响应码，再交给 parse 解析负载。
+	 * parse 返回 null 表示解析失败（应已填充 error.message）
+	 */
+	private handleHexResponse<T>(
+		ukeyResponse: UKeyWebSocketResponse,
+		operation: string,
+		parse: (response: string, error: UKeyError) => T | null
+	): UKeyResponse<T> {
+		const { result, response } = ukeyResponse;
+		const error = getDefaultErrorCode();
+		if (!result) {
+			error.message = `${operation} error. `;
+			return this.createFaultResponse(ukeyResponse, error);
+		}
+		const responseCode = UKeyUtils.getResponseCode(response);
+		if (this.fillErrorByResponseCode(responseCode, error)) {
+			return this.createFaultResponse(ukeyResponse, error);
+		}
+		const data = parse(response, error);
+		if (data === null) {
+			return this.createFaultResponse(ukeyResponse, error);
+		}
+		return this.createSuccessResponse(ukeyResponse, data);
+	}
+
+	/**
+	 * 解析名称列表负载：4 字节 size + NUL 分隔的 ASCII 名称，尾部补 00
+	 */
+	private parseNameList(response: string, error: UKeyError, operation: string): string[] | null {
+		const size = UKeyUtils.hexToInt(response.substring(8, 16));
+		if (Number.isNaN(size) || size < 1) {
+			error.message = `${operation} error. size < 1`;
+			return null;
+		}
+		return UKeyUtils.hexToAscii(response.substring(16, 16 + size * 2 - 4)).split('\0');
+	}
+
+	/**
+	 * 解析 4 字节长度前缀的十六进制数据负载
+	 */
+	private parseLengthPrefixedData(
+		response: string,
+		error: UKeyError,
+		operation: string,
+		invalidLengthMessage: string,
+		checkRet = false
+	): string | null {
+		if (checkRet && !UKeyUtils.checkCode(UKeyUtils.hexToInt(response.substring(0, 8)))) {
+			error.message = `${operation} error. checkCode failed`;
+			return null;
+		}
+		const length = UKeyUtils.hexToInt(response.substring(8, 16));
+		if (Number.isNaN(length) || length < 1) {
+			error.message = invalidLengthMessage;
+			return null;
+		}
+		return response.substring(16, 16 + length * 2);
+	}
+
 	/**
 	 * 初始化
 	 * @param wsUrl WebSocket地址 wss://127.0.0.1:1237
@@ -122,42 +213,9 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string[]>>
 	 */
 	async enumDev(bPresent: boolean): Promise<UKeyResponse<string[]>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.enumDev(bPresent);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const size = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(size) || size < 1) {
-				error.message = 'EnumDev error. ' + 'size < 1';
-				return faultResponse;
-			}
-
-			const resultStr = UKeyUtils.hexToAscii(response.substring(16, 16 + size * 2 - 2 * 2));
-			if (resultStr == null) {
-				error.message = 'EnumDev error. ' + 'hexToAscii error';
-			} else {
-				const devNameList = resultStr.split('\0');
-				if (devNameList.length < 1) {
-					error.message = 'EnumDev error. ' + 'l_DevNameList.length < 1';
-				} else {
-					const successResponse: UKeySuccessResponse<string[]> = {
-						...ukeyResponse,
-						success: true,
-						data: devNameList,
-					};
-					return successResponse;
-				}
-			}
-		} else {
-			error.message = 'EnumDev error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(await this.ukeyWebSocketClient.enumDev(bPresent), 'EnumDev', (response, error) =>
+			this.parseNameList(response, error, 'EnumDev')
+		);
 	}
 
 	/**
@@ -166,32 +224,18 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<number>>
 	 */
 	async connectDev(devName: string): Promise<UKeyResponse<number>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.connectDev(devName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.connectDev(devName),
+			'ConnectDev',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'ConnectDev error. ret != 0x00';
+					return null;
+				}
+				return UKeyUtils.hexToInt(response.substring(8, 16));
 			}
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
-				const handle = UKeyUtils.hexToInt(response.substring(8, 16));
-				const successResponse: UKeySuccessResponse<number> = {
-					...ukeyResponse,
-					success: true,
-					data: handle,
-				};
-				return successResponse;
-			} else {
-				error.message = 'ConnectDev error. ' + 'ret != 0x00';
-			}
-		} else {
-			error.message = 'ConnectDev error. ';
-		}
-		return faultResponse;
+		);
 	}
 	/**
 	 * 断开设备连接
@@ -199,30 +243,7 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async disConnectDev(devHandle: number): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.disConnectDev(devHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'DisconnectDev error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(await this.ukeyWebSocketClient.disConnectDev(devHandle), 'DisconnectDev');
 	}
 
 	/**
@@ -232,29 +253,7 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async setLabel(devHandle: number, label: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.setLabel(devHandle, label);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'SetLabel error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(await this.ukeyWebSocketClient.setLabel(devHandle, label), 'SetLabel');
 	}
 
 	/**
@@ -263,38 +262,20 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<DevInfo>>
 	 */
 	async getDevInfo(devHandle: number): Promise<UKeyResponse<DevInfo>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.getDevInfo(devHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-
-			const devInfo = response;
-			if (devInfo == null || devInfo.length < 396) {
-				error.message = 'GetDevInfo error. Invalid response length';
-			} else {
-				const label = UKeyUtils.hexToAscii(devInfo.substring(268, 332));
-				const serialNumber = UKeyUtils.hexToAscii(devInfo.substring(332, 396));
-
-				const successResponse: UKeySuccessResponse<DevInfo> = {
-					...ukeyResponse,
-					success: true,
-					data: {
-						label,
-						serialNumber,
-					},
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.getDevInfo(devHandle),
+			'GetDevInfo',
+			(response, error) => {
+				if (response == null || response.length < 396) {
+					error.message = 'GetDevInfo error. Invalid response length';
+					return null;
+				}
+				return {
+					label: UKeyUtils.hexToAscii(response.substring(268, 332)),
+					serialNumber: UKeyUtils.hexToAscii(response.substring(332, 396)),
 				};
-				return successResponse;
 			}
-		} else {
-			error.message = 'GetDevInfo error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	// 应用管理相关方法
@@ -304,42 +285,11 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string[]>>
 	 */
 	async enumApplication(devHandle: number): Promise<UKeyResponse<string[]>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.enumApplication(devHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const size = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(size) || size < 1) {
-				error.message = 'EnumApplication error. size < 1';
-				return faultResponse;
-			}
-
-			const resultStr = UKeyUtils.hexToAscii(response.substring(16, 16 + size * 2 - 2 * 2));
-			if (resultStr == null) {
-				error.message = 'EnumApplication error. hexToAscii error';
-			} else {
-				const appNameList = resultStr.split('\0');
-				if (appNameList.length < 1) {
-					error.message = 'EnumApplication error. appNameList.length < 1';
-				} else {
-					const successResponse: UKeySuccessResponse<string[]> = {
-						...ukeyResponse,
-						success: true,
-						data: appNameList,
-					};
-					return successResponse;
-				}
-			}
-		} else {
-			error.message = 'EnumApplication error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.enumApplication(devHandle),
+			'EnumApplication',
+			(response, error) => this.parseNameList(response, error, 'EnumApplication')
+		);
 	}
 
 	/**
@@ -349,34 +299,20 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<number>>
 	 */
 	async openApplication(devHandle: number, appName: string): Promise<UKeyResponse<number>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.openApplication(devHandle, appName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.openApplication(devHandle, appName),
+			'OpenApplication',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'OpenApplication error. checkCode failed';
+					return null;
+				}
+				return UKeyUtils.hexToInt(response.substring(8, 16));
 			}
-
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
-				const handle = UKeyUtils.hexToInt(response.substring(8, 16));
-				const successResponse: UKeySuccessResponse<number> = {
-					...ukeyResponse,
-					success: true,
-					data: handle,
-				};
-				return successResponse;
-			} else {
-				error.message = 'OpenApplication error. checkCode failed';
-			}
-		} else {
-			error.message = 'OpenApplication error. ';
-		}
-		return faultResponse;
+		);
 	}
+
 	/**
 	 * 验证PIN
 	 * @param appHandle 应用句柄
@@ -459,29 +395,7 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async closeApplication(appHandle: number): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.closeApplication(appHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'CloseApplication error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(await this.ukeyWebSocketClient.closeApplication(appHandle), 'CloseApplication');
 	}
 
 	// 容器管理相关方法
@@ -491,42 +405,11 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string[]>>
 	 */
 	async enumContainer(appHandle: number): Promise<UKeyResponse<string[]>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.enumContainer(appHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const size = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(size) || size < 1) {
-				error.message = 'EnumContainer error. size < 1';
-				return faultResponse;
-			}
-
-			const resultStr = UKeyUtils.hexToAscii(response.substring(16, 16 + size * 2 - 2 * 2));
-			if (resultStr == null) {
-				error.message = 'EnumContainer error. hexToAscii error';
-			} else {
-				const containerNameList = resultStr.split('\0');
-				if (containerNameList.length < 1) {
-					error.message = 'EnumContainer error. containerNameList.length < 1';
-				} else {
-					const successResponse: UKeySuccessResponse<string[]> = {
-						...ukeyResponse,
-						success: true,
-						data: containerNameList,
-					};
-					return successResponse;
-				}
-			}
-		} else {
-			error.message = 'EnumContainer error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.enumContainer(appHandle),
+			'EnumContainer',
+			(response, error) => this.parseNameList(response, error, 'EnumContainer')
+		);
 	}
 
 	/**
@@ -536,33 +419,18 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<number>>
 	 */
 	async createContainer(appHandle: number, conName: string): Promise<UKeyResponse<number>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.createContainer(appHandle, conName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.createContainer(appHandle, conName),
+			'CreateContainer',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'CreateContainer error. checkCode failed';
+					return null;
+				}
+				return UKeyUtils.hexToInt(response.substring(8, 16));
 			}
-
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
-				const handle = UKeyUtils.hexToInt(response.substring(8, 16));
-				const successResponse: UKeySuccessResponse<number> = {
-					...ukeyResponse,
-					success: true,
-					data: handle,
-				};
-				return successResponse;
-			} else {
-				error.message = 'CreateContainer error. checkCode failed';
-			}
-		} else {
-			error.message = 'CreateContainer error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -572,29 +440,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async deleteContainer(appHandle: number, conName: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.deleteContainer(appHandle, conName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'DeleteContainer error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.deleteContainer(appHandle, conName),
+			'DeleteContainer'
+		);
 	}
 
 	/**
@@ -604,33 +453,18 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<number>>
 	 */
 	async openContainer(appHandle: number, conName: string): Promise<UKeyResponse<number>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.openContainer(appHandle, conName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.openContainer(appHandle, conName),
+			'OpenContainer',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'OpenContainer error. checkCode failed';
+					return null;
+				}
+				return UKeyUtils.hexToInt(response.substring(8, 16));
 			}
-
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
-				const handle = UKeyUtils.hexToInt(response.substring(8, 16));
-				const successResponse: UKeySuccessResponse<number> = {
-					...ukeyResponse,
-					success: true,
-					data: handle,
-				};
-				return successResponse;
-			} else {
-				error.message = 'OpenContainer error. checkCode failed';
-			}
-		} else {
-			error.message = 'OpenContainer error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -639,29 +473,7 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async closeContainer(conHandle: number): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.closeContainer(conHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'CloseContainer error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(await this.ukeyWebSocketClient.closeContainer(conHandle), 'CloseContainer');
 	}
 
 	/**
@@ -670,44 +482,21 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<ContainerType>>
 	 */
 	async getContainerType(conHandle: number): Promise<UKeyResponse<ContainerType>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.getContainerType(conHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
-				const typeValue = UKeyUtils.hexToInt(response.substring(8, 16));
-				let typeDesc = '混沌状态';
-				if (typeValue === 0) {
-					typeDesc = '空容器';
-				} else if (typeValue === 1) {
-					typeDesc = 'RSA容器';
-				} else if (typeValue === 2) {
-					typeDesc = 'ECC容器';
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.getContainerType(conHandle),
+			'GetContainerType',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'GetContainerType error. checkCode failed';
+					return null;
 				}
-				const successResponse: UKeySuccessResponse<ContainerType> = {
-					...ukeyResponse,
-					success: true,
-					data: {
-						type: typeValue,
-						label: typeDesc,
-					},
-				};
-				return successResponse;
-			} else {
-				error.message = 'GetContainerType error. checkCode failed';
+				const typeValue = UKeyUtils.hexToInt(response.substring(8, 16));
+				const labels = ['空容器', 'RSA容器', 'ECC容器'];
+				const typeDesc = labels[typeValue] ?? '混沌状态';
+				return { type: typeValue, label: typeDesc };
 			}
-		} else {
-			error.message = 'GetContainerType error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	// 证书管理相关方法
@@ -719,29 +508,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async importCertificate(conHandle: number, keyType: boolean, hexCert: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.importCertificate(conHandle, keyType, hexCert);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'ImportCertificate error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.importCertificate(conHandle, keyType, hexCert),
+			'ImportCertificate'
+		);
 	}
 
 	/**
@@ -751,33 +521,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async exportCertificate(conHandle: number, keyType: boolean): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.exportCertificate(conHandle, keyType);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const size = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(size) || size < 1) {
-				error.message = 'ExportCertificate error. size < 1';
-				return faultResponse;
-			}
-
-			const cert = response.substring(16, 16 + size * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: cert,
-			};
-			return successResponse;
-		} else {
-			error.message = 'ExportCertificate error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.exportCertificate(conHandle, keyType),
+			'ExportCertificate',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'ExportCertificate', 'ExportCertificate error. size < 1')
+		);
 	}
 
 	/**
@@ -787,32 +536,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async exportPublicKey(conHandle: number, keyType: boolean): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.exportPublicKey(conHandle, keyType);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const pubKeyLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(pubKeyLen) || pubKeyLen < 1) {
-				error.message = 'ExportPublicKey error. size < 1';
-				return faultResponse;
-			}
-			const pubKey = response.substring(16, 16 + pubKeyLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: pubKey,
-			};
-			return successResponse;
-		} else {
-			error.message = 'ExportPublicKey error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.exportPublicKey(conHandle, keyType),
+			'ExportPublicKey',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'ExportPublicKey', 'ExportPublicKey error. size < 1')
+		);
 	}
 
 	// 密钥生成相关方法
@@ -823,44 +552,24 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<RsaPublicKeyBlob>>
 	 */
 	async genRSAKeyPair(conHandle: number, bitLength: RSAKeyLength): Promise<UKeyResponse<RsaPublicKeyBlob>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.genRSAKeyPair(conHandle, bitLength);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.genRSAKeyPair(conHandle, bitLength),
+			'GenRSAKeyPair',
+			(response, error) => {
+				// 返回完整的响应，包含算法ID、密钥长度、模数和公钥指数等信息
+				const algId = UKeyUtils.hexToInt(response.substring(8, 16));
+				// bitLen 为密钥位长（如 2048），模数按位长换算的字节数右对齐截取
+				const bitLen = UKeyUtils.hexToInt(response.substring(16, 24));
+				if (Number.isNaN(bitLen) || bitLen < 1) {
+					error.message = 'GenRSAKeyPair error. invalid key length';
+					return null;
+				}
+				const byteLen = bitLen / 8;
+				const modulus = response.substring(24 + 256 * 2 - byteLen * 2, 24 + 256 * 2);
+				const publicExponent = response.substring(24 + 256 * 2, 24 + 256 * 2 + 8);
+				return { algId: algId, bitLen: bitLen, modulus: modulus, publicExponent: publicExponent };
 			}
-			// 返回完整的响应，包含算法ID、密钥长度、模数和公钥指数等信息
-			const algId = UKeyUtils.hexToInt(response.substring(8, 16));
-			// bitLen 为密钥位长（如 2048），模数按位长换算的字节数右对齐截取
-			const bitLen = UKeyUtils.hexToInt(response.substring(16, 24));
-			if (Number.isNaN(bitLen) || bitLen < 1) {
-				error.message = 'GenRSAKeyPair error. invalid key length';
-				return faultResponse;
-			}
-			const byteLen = bitLen / 8;
-			const modulus = response.substring(24 + 256 * 2 - byteLen * 2, 24 + 256 * 2);
-			const publicExponent = response.substring(24 + 256 * 2, 24 + 256 * 2 + 8);
-			const publicKeyBlob: RsaPublicKeyBlob = {
-				algId: algId,
-				bitLen: bitLen,
-				modulus: modulus,
-				publicExponent: publicExponent,
-			};
-
-			const successResponse: UKeySuccessResponse<RsaPublicKeyBlob> = {
-				...ukeyResponse,
-				success: true,
-				data: publicKeyBlob,
-			};
-			return successResponse;
-		} else {
-			error.message = 'GenRSAKeyPair error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -877,36 +586,16 @@ class UKeyClient {
 		hexSessionKeyEncryptedData: string,
 		hexRsaPriKeyEncryptedData: string
 	): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.importRSAKeyPair(
-			conHandle,
-			algId,
-			hexSessionKeyEncryptedData,
-			hexRsaPriKeyEncryptedData
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.importRSAKeyPair(
+				conHandle,
+				algId,
+				hexSessionKeyEncryptedData,
+				hexRsaPriKeyEncryptedData
+			),
+			'ImportRSAKeyPair'
 		);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'ImportRSAKeyPair error. ';
-		}
-		return faultResponse;
 	}
-
 	/**
 	 * RSA签名
 	 * @param conHandle 容器句柄
@@ -914,33 +603,17 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async rsaSignData(conHandle: number, hexData: string): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.rsaSignData(conHandle, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-
-			const signLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(signLen) || signLen < 1) {
-				error.message = 'RSASignData error. invalid signature length';
-				return faultResponse;
-			}
-			const signData = response.substring(16, 16 + signLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: signData,
-			};
-			return successResponse;
-		} else {
-			error.message = 'RSASignData error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.rsaSignData(conHandle, hexData),
+			'RSASignData',
+			(response, error) =>
+				this.parseLengthPrefixedData(
+					response,
+					error,
+					'RSASignData',
+					'RSASignData error. invalid signature length'
+				)
+		);
 	}
 
 	/**
@@ -955,18 +628,15 @@ class UKeyClient {
 		algId: AlgorithmId,
 		hexPubKey: string
 	): Promise<UKeyResponse<RsaSessionKey>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.rsaExportSessionKey(conHandle, algId, hexPubKey);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			// 响应头4字节为响应码，需按小端序转为整数后判断
-			if (UKeyUtils.checkCode(UKeyUtils.hexToInt(response.substring(0, 8)))) {
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.rsaExportSessionKey(conHandle, algId, hexPubKey),
+			'RSAExportSessionKey',
+			(response, error) => {
+				// 响应头4字节为响应码，需按小端序转为整数后判断
+				if (!UKeyUtils.checkCode(UKeyUtils.hexToInt(response.substring(0, 8)))) {
+					error.message = 'RSAExportSessionKey error. response != 0x00';
+					return null;
+				}
 				let index = 8;
 				const sessionKey = UKeyUtils.hexToInt(response.substring(index, index + 8));
 				index += 8;
@@ -974,22 +644,12 @@ class UKeyClient {
 				index += 8;
 				if (Number.isNaN(datalen) || datalen < 1) {
 					error.message = 'RSAExportSessionKey error. invalid cipher length';
-					return faultResponse;
+					return null;
 				}
 				const cipher = response.substring(index, index + datalen * 2);
-				const successResponse: UKeySuccessResponse<RsaSessionKey> = {
-					...ukeyResponse,
-					success: true,
-					data: { sessionKey, cipher },
-				};
-				return successResponse;
-			} else {
-				error.message = 'RSAExportSessionKey error. response != 0x00';
+				return { sessionKey, cipher };
 			}
-		} else {
-			error.message = 'RSAExportSessionKey error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -998,34 +658,20 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<EccPublicKeyBlob>>
 	 */
 	async genECCKeyPair(conHandle: number): Promise<UKeyResponse<EccPublicKeyBlob>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.genECCKeyPair(conHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.genECCKeyPair(conHandle),
+			'GenECCKeyPair',
+			(response) => {
+				// 解析ECC公钥信息
+				let index = 8;
+				const bitLen = UKeyUtils.hexToInt(response.substring(index, index + 8));
+				index += 8;
+				const xCoordinate = response.substring(index, index + 128);
+				index += 128;
+				const yCoordinate = response.substring(index, index + 128);
+				return { bitLen, xCoordinate, yCoordinate };
 			}
-			// 解析ECC公钥信息
-			let index = 8;
-			const bitLen = UKeyUtils.hexToInt(response.substring(index, index + 8));
-			index += 8;
-			const xCoordinate = response.substring(index, index + 128);
-			index += 128;
-			const yCoordinate = response.substring(index, index + 128);
-			const eccPublicKeyBlob: EccPublicKeyBlob = { bitLen, xCoordinate, yCoordinate };
-			const successResponse: UKeySuccessResponse<EccPublicKeyBlob> = {
-				...ukeyResponse,
-				success: true,
-				data: eccPublicKeyBlob,
-			};
-			return successResponse;
-		} else {
-			error.message = 'GenECCKeyPair error. ';
-		}
-		return faultResponse;
+		);
 	}
 	/**
 	 * 导入ECC密钥对
@@ -1034,29 +680,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async importECCKeyPair(conHandle: number, hexData: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.importECCKeyPair(conHandle, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'ImportECCKeyPair error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.importECCKeyPair(conHandle, hexData),
+			'ImportECCKeyPair'
+		);
 	}
 
 	/**
@@ -1066,29 +693,16 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<EccSignatureBlob>>
 	 */
 	async eccSignData(conHandle: number, hexData: string): Promise<UKeyResponse<EccSignatureBlob>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.eccSignData(conHandle, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.eccSignData(conHandle, hexData),
+			'ECCSignData',
+			(response) => {
+				const r = response.substring(8, 8 + 64 * 2);
+				const s = response.substring(8 + 64 * 2, 8 + 64 * 4);
+				const signData = r.substring(64, 64 * 2) + s.substring(64, 64 * 2);
+				return { r, s, signature: signData };
 			}
-			const r = response.substring(8, 8 + 64 * 2);
-			const s = response.substring(8 + 64 * 2, 8 + 64 * 4);
-			const signData = r.substring(64, 64 * 2) + s.substring(64, 64 * 2);
-			const successResponse: UKeySuccessResponse<EccSignatureBlob> = {
-				...ukeyResponse,
-				success: true,
-				data: { r, s, signature: signData },
-			};
-			return successResponse;
-		} else {
-			error.message = 'ECCSignData error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -1104,53 +718,40 @@ class UKeyClient {
 		algId: AlgorithmId,
 		hexPubKey: string
 	): Promise<UKeyResponse<EccSessionKey>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.eccExportSessionKey(conHandle, algId, hexPubKey);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.eccExportSessionKey(conHandle, algId, hexPubKey),
+			'ECCExportSessionKey',
+			(response, error) => {
+				let index = 8;
+				const sessionKey = UKeyUtils.hexToInt(response.substring(index, index + 8));
+				index += 8;
+				const x = response.substring(index, index + 128);
+				index += 128;
 
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
+				const y = response.substring(index, index + 128);
+				index += 128;
+
+				const hash = response.substring(index, index + 64);
+				index += 64;
+
+				const len = UKeyUtils.hexToInt(response.substring(index, index + 8));
+				index += 8;
+				if (Number.isNaN(len) || len < 1) {
+					error.message = 'ECCExportSessionKey error. invalid cipher length';
+					return null;
+				}
+				const cipher = response.substring(index, index + len * 2);
+
+				const cipherBlob: EccCipherBlob = {
+					xCoordinate: x,
+					yCoordinate: y,
+					hash: hash,
+					cipherLen: len,
+					cipher: cipher,
+				};
+				return { sessionKey, cipherBlob };
 			}
-			let index = 8;
-			const sessionKey = UKeyUtils.hexToInt(response.substring(index, index + 8));
-			index += 8;
-			const x = response.substring(index, index + 128);
-			index += 128;
-
-			const y = response.substring(index, index + 128);
-			index += 128;
-
-			const hash = response.substring(index, index + 64);
-			index += 64;
-
-			const len = UKeyUtils.hexToInt(response.substring(index, index + 8));
-			index += 8;
-			if (Number.isNaN(len) || len < 1) {
-				error.message = 'ECCExportSessionKey error. invalid cipher length';
-				return faultResponse;
-			}
-			const cipher = response.substring(index, index + len * 2);
-
-			const cipherBlob: EccCipherBlob = {
-				xCoordinate: x,
-				yCoordinate: y,
-				hash: hash,
-				cipherLen: len,
-				cipher: cipher,
-			};
-			const successResponse: UKeySuccessResponse<EccSessionKey> = {
-				...ukeyResponse,
-				success: true,
-				data: { sessionKey, cipherBlob },
-			};
-			return successResponse;
-		} else {
-			error.message = 'ECCExportSessionKey error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	// 加密解密相关方法
@@ -1161,29 +762,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async encryptInit(sessionKey: number, hexEncParam: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.encryptInit(sessionKey, hexEncParam);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'EncryptInit error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.encryptInit(sessionKey, hexEncParam),
+			'EncryptInit'
+		);
 	}
 
 	/**
@@ -1193,32 +775,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async encrypt(sessionKey: number, hexData: string): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.encrypt(sessionKey, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const encLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(encLen) || encLen < 1) {
-				error.message = 'Encrypt error. invalid data length';
-				return faultResponse;
-			}
-			const encData = response.substring(16, 16 + encLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: encData,
-			};
-			return successResponse;
-		} else {
-			error.message = 'Encrypt error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.encrypt(sessionKey, hexData),
+			'Encrypt',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'Encrypt', 'Encrypt error. invalid data length')
+		);
 	}
 
 	/**
@@ -1228,25 +790,11 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async encryptUpdate(sessionKey: number, hexData: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.encryptUpdate(sessionKey, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const successResponse: UKeySuccessResponse<boolean> = {
-				...ukeyResponse,
-				success: true,
-				data: true,
-			};
-			return successResponse;
-		} else {
-			error.message = 'EncryptUpdate error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.encryptUpdate(sessionKey, hexData),
+			'EncryptUpdate',
+			() => true
+		);
 	}
 
 	/**
@@ -1255,32 +803,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async encryptFinal(sessionKey: number): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.encryptFinal(sessionKey);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const encLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(encLen) || encLen < 1) {
-				error.message = 'EncryptFinal error. invalid data length';
-				return faultResponse;
-			}
-			const encData = response.substring(16, 16 + encLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: encData,
-			};
-			return successResponse;
-		} else {
-			error.message = 'EncryptFinal error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.encryptFinal(sessionKey),
+			'EncryptFinal',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'EncryptFinal', 'EncryptFinal error. invalid data length')
+		);
 	}
 
 	// 摘要计算相关方法
@@ -1298,27 +826,11 @@ class UKeyClient {
 		hexPubKey: string,
 		signerId: string
 	): Promise<UKeyResponse<number>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.digestInit(devHandle, algId, hexPubKey, signerId);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const hashHandle = UKeyUtils.hexToInt(response.substring(8, 16));
-			const successResponse: UKeySuccessResponse<number> = {
-				...ukeyResponse,
-				success: true,
-				data: hashHandle, // 返回句柄值
-			};
-			return successResponse;
-		} else {
-			error.message = 'DigestInit error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.digestInit(devHandle, algId, hexPubKey, signerId),
+			'DigestInit',
+			(response) => UKeyUtils.hexToInt(response.substring(8, 16))
+		);
 	}
 
 	/**
@@ -1328,32 +840,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async digest(hashHandle: number, hexData: string): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.digest(hashHandle, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const digestLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(digestLen) || digestLen < 1) {
-				error.message = 'Digest error. invalid digest length';
-				return faultResponse;
-			}
-			const digest = response.substring(16, 16 + digestLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: digest,
-			};
-			return successResponse;
-		} else {
-			error.message = 'Digest error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.digest(hashHandle, hexData),
+			'Digest',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'Digest', 'Digest error. invalid digest length')
+		);
 	}
 	/**
 	 * 分组摘要计算 要配合digestInit和digestFinal使用
@@ -1362,29 +854,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async digestUpdate(hashHandle: number, hexData: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.digestUpdate(hashHandle, hexData);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'DigestUpdate error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.digestUpdate(hashHandle, hexData),
+			'DigestUpdate'
+		);
 	}
 
 	/**
@@ -1393,32 +866,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async digestFinal(hashHandle: number): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.digestFinal(hashHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const digestLen = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(digestLen) || digestLen < 1) {
-				error.message = 'Digest error. invalid digest length';
-				return faultResponse;
-			}
-			const digest = response.substring(16, 16 + digestLen * 2);
-			const successResponse: UKeySuccessResponse<string> = {
-				...ukeyResponse,
-				success: true,
-				data: digest,
-			};
-			return successResponse;
-		} else {
-			error.message = 'DigestFinal error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.digestFinal(hashHandle),
+			'DigestFinal',
+			(response, error) =>
+				this.parseLengthPrefixedData(response, error, 'DigestFinal', 'Digest error. invalid digest length')
+		);
 	}
 
 	// 通用方法
@@ -1428,29 +881,7 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async closeHandle(handle: number): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.closeHandle(handle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'CloseHandle error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(await this.ukeyWebSocketClient.closeHandle(handle), 'CloseHandle');
 	}
 
 	// 文件管理相关方法
@@ -1460,44 +891,12 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string[]>>
 	 */
 	async enumSKFile(appHandle: number): Promise<UKeyResponse<string[]>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.enumSKFile(appHandle);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const size = UKeyUtils.hexToInt(response.substring(8, 16));
-			if (Number.isNaN(size) || size < 1) {
-				error.message = 'EnumSKFile error. size < 1';
-				return faultResponse;
-			}
-
-			const resultStr = UKeyUtils.hexToAscii(response.substring(16, 16 + size * 2 - 2 * 2));
-			if (resultStr == null) {
-				error.message = 'EnumSKFile error. hexToAscii error';
-			} else {
-				const fileNameList = resultStr.split('\0');
-				if (fileNameList.length < 1) {
-					error.message = 'EnumSKFile error. fileNameList.length < 1';
-					return faultResponse;
-				}
-				const successResponse: UKeySuccessResponse<string[]> = {
-					...ukeyResponse,
-					success: true,
-					data: fileNameList,
-				};
-				return successResponse;
-			}
-		} else {
-			error.message = 'EnumSKFile error. ';
-		}
-		return faultResponse;
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.enumSKFile(appHandle),
+			'EnumSKFile',
+			(response, error) => this.parseNameList(response, error, 'EnumSKFile')
+		);
 	}
-
 	/**
 	 * 删除SK文件
 	 * @param appHandle 应用句柄
@@ -1505,29 +904,10 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<boolean>>
 	 */
 	async deleteSKFile(appHandle: number, fileName: string): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.deleteSKFile(appHandle, fileName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'DeleteSKFile error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.deleteSKFile(appHandle, fileName),
+			'DeleteSKFile'
+		);
 	}
 
 	/**
@@ -1537,20 +917,17 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<FileAttribute>>
 	 */
 	async getSKFileInfo(appHandle: number, fileName: string): Promise<UKeyResponse<FileAttribute>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.getSKFileInfo(appHandle, fileName);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			let indexStart = 0,
-				indexEnd = 4 * 2;
-			const ret = UKeyUtils.hexToInt(response.substring(indexStart, indexEnd));
-			if (UKeyUtils.checkCode(ret)) {
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.getSKFileInfo(appHandle, fileName),
+			'GetSKFileInfo',
+			(response, error) => {
+				let indexStart = 0,
+					indexEnd = 4 * 2;
+				const ret = UKeyUtils.hexToInt(response.substring(indexStart, indexEnd));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'GetSKFileInfo error. checkCode failed';
+					return null;
+				}
 				indexStart = indexEnd;
 				indexEnd = indexStart + 32 * 2;
 				const fileName = UKeyUtils.hexToAscii(response.substring(indexStart, indexEnd));
@@ -1564,24 +941,14 @@ class UKeyClient {
 				indexEnd = indexStart + 4 * 2;
 				const writeRights = UKeyUtils.hexToInt(response.substring(indexStart, indexEnd));
 
-				const successResponse: UKeySuccessResponse<FileAttribute> = {
-					...ukeyResponse,
-					success: true,
-					data: {
-						fileName,
-						fileSize,
-						readRights,
-						writeRights,
-					},
+				return {
+					fileName,
+					fileSize,
+					readRights,
+					writeRights,
 				};
-				return successResponse;
-			} else {
-				error.message = 'GetSKFileInfo error. checkCode failed';
 			}
-		} else {
-			error.message = 'GetSKFileInfo error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -1600,35 +967,10 @@ class UKeyClient {
 		read: number,
 		ulFileWRight: number
 	): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.createSKFile(
-			appHandle,
-			fileName,
-			fileSize,
-			read,
-			ulFileWRight
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.createSKFile(appHandle, fileName, fileSize, read, ulFileWRight),
+			'CreateSKFile'
 		);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'CreateSKFile error. ';
-		}
-		return faultResponse;
 	}
 
 	/**
@@ -1645,37 +987,23 @@ class UKeyClient {
 		offset: number,
 		length: number
 	): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.readSKFile(appHandle, fileName, offset, length);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.readSKFile(appHandle, fileName, offset, length),
+			'ReadSKFile',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'ReadSKFile error. checkCode failed';
+					return null;
+				}
 				const realReadSize = UKeyUtils.hexToInt(response.substring(8, 16));
 				if (Number.isNaN(realReadSize) || realReadSize < 1) {
 					error.message = 'ReadSKFile error. size < 1';
-					return faultResponse;
+					return null;
 				}
-				const realReadData = response.substring(16, 16 + realReadSize * 2);
-				const successResponse: UKeySuccessResponse<string> = {
-					...ukeyResponse,
-					success: true,
-					data: realReadData,
-				};
-				return successResponse;
-			} else {
-				error.message = 'ReadSKFile error. checkCode failed';
+				return response.substring(16, 16 + realReadSize * 2);
 			}
-		} else {
-			error.message = 'ReadSKFile error. ';
-		}
-		return faultResponse;
+		);
 	}
 
 	/**
@@ -1692,29 +1020,10 @@ class UKeyClient {
 		offset: number,
 		data: string
 	): Promise<UKeyResponse<boolean>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.writeSKFile(appHandle, fileName, offset, data);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			if (UKeyUtils.checkCode(response)) {
-				const successResponse: UKeySuccessResponse<boolean> = {
-					...ukeyResponse,
-					success: true,
-					data: true,
-				};
-				return successResponse;
-			} else {
-				//response 是一个10进制数。
-				//167772165 ->0x0a000005
-				this.fillErrorByCode(Number.parseInt(response), error);
-				return faultResponse;
-			}
-		} else {
-			error.message = 'WriteSKFile error. ';
-		}
-		return faultResponse;
+		return this.handleVoidResponse(
+			await this.ukeyWebSocketClient.writeSKFile(appHandle, fileName, offset, data),
+			'WriteSKFile'
+		);
 	}
 
 	/**
@@ -1724,37 +1033,23 @@ class UKeyClient {
 	 * @returns Promise<UKeyResponse<string>>
 	 */
 	async genRandomData(devHandle: number, length: number): Promise<UKeyResponse<string>> {
-		const ukeyResponse = await this.ukeyWebSocketClient.genRandomData(devHandle, length);
-		const { result, response } = ukeyResponse;
-		const error = getDefaultErrorCode();
-
-		const faultResponse: UKeyErrorResponse = { ...ukeyResponse, success: false, error };
-		if (result) {
-			const responseCode = UKeyUtils.getResponseCode(response);
-			if (this.fillErrorByResponseCode(responseCode, error)) {
-				return faultResponse;
-			}
-			const ret = UKeyUtils.hexToInt(response.substring(0, 8));
-			if (UKeyUtils.checkCode(ret)) {
+		return this.handleHexResponse(
+			await this.ukeyWebSocketClient.genRandomData(devHandle, length),
+			'GenRandomData',
+			(response, error) => {
+				const ret = UKeyUtils.hexToInt(response.substring(0, 8));
+				if (!UKeyUtils.checkCode(ret)) {
+					error.message = 'GenRandomData error. checkCode failed';
+					return null;
+				}
 				const genSize = UKeyUtils.hexToInt(response.substring(8, 16));
 				if (Number.isNaN(genSize) || genSize < 1) {
 					error.message = 'GenRandomData error. size < 1';
-					return faultResponse;
+					return null;
 				}
-				const genData = response.substring(16, 16 + genSize * 2);
-				const successResponse: UKeySuccessResponse<string> = {
-					...ukeyResponse,
-					success: true,
-					data: genData,
-				};
-				return successResponse;
-			} else {
-				error.message = 'GenRandomData error. checkCode failed';
+				return response.substring(16, 16 + genSize * 2);
 			}
-		} else {
-			error.message = 'GenRandomData error. ';
-		}
-		return faultResponse;
+		);
 	}
 	/**
 	 * 释放资源

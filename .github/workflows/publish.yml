@@ -5,13 +5,23 @@ on:
         tags:
             - "v*"
     workflow_dispatch:
+        inputs:
+            dry_run:
+                description: "仅构建校验，不发布到 npm"
+                type: boolean
+                default: false
 
 permissions:
     contents: read
 
+concurrency:
+    group: publish-${{ github.ref }}
+    cancel-in-progress: false
+
 jobs:
     publish:
         runs-on: ubuntu-latest
+        timeout-minutes: 15
 
         permissions:
             contents: read
@@ -20,72 +30,49 @@ jobs:
         steps:
             # 1. Checkout
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
 
-            # 2. Setup Node.js
+            # 2. Setup Node.js（发布构建关闭自动缓存，避免缓存污染）
             - name: Setup Node.js
-              uses: actions/setup-node@v4
+              uses: actions/setup-node@v7
               with:
                   node-version: 24
                   package-manager-cache: false
 
             # 3. Setup pnpm
             - name: Setup pnpm
-              uses: pnpm/action-setup@v4
+              uses: pnpm/action-setup@v6
               with:
                   version: 12.18.0
 
-            # 4. Upgrade npm CLI
-            - name: Upgrade npm CLI
+            # 4. 固定 npm 版本：OIDC 可信发布需要 >= 11.5.1，固定版本避免 @latest 漂移
+            - name: Ensure npm CLI for OIDC
               run: |
-                  npm install -g npm@latest
-                  echo "Node version:"
-                  node --version
-                  echo "npm version:"
-                  npm --version
-                  echo "Registry:"
-                  npm config get registry
-
-            # 5. Clean npm authentication configuration
-            - name: Clean npm authentication configuration
-              shell: bash
-              run: |
-                  npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
-
-                  if [ -f "$npmrc" ]; then
-                    echo "Checking npm user configuration: $npmrc"
-                    sed -i '/_authToken/d' "$npmrc"
-                  fi
-
-                  if [ -f ".npmrc" ]; then
-                    echo "Checking project .npmrc"
-                    sed -i '/_authToken/d' ".npmrc"
-                  fi
-
-            # 6. Diagnose OIDC
-            - name: Diagnose npm OIDC
-              run: |
-                  echo "===== Versions ====="
+                  npm install -g npm@11.21.3
                   node --version
                   npm --version
 
-                  echo "===== Registry ====="
-                  npm config get registry
-
-                  echo "===== GitHub OIDC ====="
-                  node -e "console.log({
-                    requestUrl: !!process.env.ACTIONS_ID_TOKEN_REQUEST_URL,
-                    requestToken: !!process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
-                  })"
-
-                  echo "===== npm auth environment ====="
-                  node -e "console.log({
-                    nodeAuthToken: !!process.env.NODE_AUTH_TOKEN
-                  })"
-
-            # 7. Install dependencies
+            # 5. Install dependencies
             - name: Install dependencies
               run: pnpm install --frozen-lockfile
+
+            # 6. 发布前质量门禁
+            - name: Lint
+              run: pnpm lint
+
+            - name: Test
+              run: pnpm test
+
+            # 7. 标签推送时校验 tag 与 package.json 版本一致
+            - name: Verify tag matches package version
+              if: startsWith(github.ref, 'refs/tags/v')
+              run: |
+                  pkg_version=$(node -p "require('./package.json').version")
+                  tag_version="${GITHUB_REF_NAME#v}"
+                  if [ "$pkg_version" != "$tag_version" ]; then
+                    echo "Tag v$tag_version does not match package.json version $pkg_version"
+                    exit 1
+                  fi
 
             # 8. Build
             - name: Build
@@ -95,6 +82,7 @@ jobs:
             - name: Verify package
               run: npm pack --dry-run
 
-            # 10. Publish to npm using OIDC
+            # 10. Publish to npm（OIDC 自动认证并附带 provenance，无需 --provenance）
             - name: Publish to npm
-              run: npm publish --provenance
+              if: github.event.inputs.dry_run != 'true'
+              run: npm publish
