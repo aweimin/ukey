@@ -1,4 +1,4 @@
-# pnpm 11 项目级配置（从 .npmrc 迁入）
+# pnpm 项目级配置（从 .npmrc 迁入）
 shamefullyHoist: false
 virtualStoreDir: .pnpm
 ignoreScripts: false
